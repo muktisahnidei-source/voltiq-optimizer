@@ -64,9 +64,19 @@ elif data_mode == "Upload CSV":
     if list(df.columns) != ["hour", "load", "solar"] or len(df) != 24:
         st.error("CSV must have columns: hour, load, solar and exactly 24 rows.")
         st.stop()
+    if not np.array_equal(pd.to_numeric(df["hour"], errors="coerce").to_numpy(), hours):
+        st.error("CSV hour column must contain the integers 1 through 24 in order.")
+        st.stop()
+    numeric = df[["load", "solar"]].apply(pd.to_numeric, errors="coerce")
+    if numeric.isna().any().any() or not np.isfinite(numeric.to_numpy()).all():
+        st.error("Load and solar columns must contain finite numeric values only.")
+        st.stop()
+    if (numeric < 0).any().any():
+        st.error("Load and solar values cannot be negative.")
+        st.stop()
 
-    load = df["load"].values
-    solar = df["solar"].values
+    load = numeric["load"].to_numpy(dtype=float)
+    solar = numeric["solar"].to_numpy(dtype=float)
 
 else:
     st.subheader("IoT Hardware Mode")
@@ -130,8 +140,9 @@ soc_max = 0.9 * capacity
 if failure == "Solar Failure":
     solar[:] = 0
 
-if failure == "Grid Outage":
-    grid_price = 100  # strong penalty
+# Grid outage is modelled as a hard physical constraint, not an artificial
+# high-price penalty. The same grid limit is used by both strategies.
+grid_limit = 0.0 if failure == "Grid Outage" else 3.0
 
 if failure == "Battery Degradation":
     capacity *= 0.5
@@ -140,98 +151,93 @@ if failure == "Battery Degradation":
 
 # ================= BASELINE: RULE-BASED =================
 def rule_based(load, solar):
+    """Greedy baseline using the same physical limits as the LP model."""
     soc = 0.5 * capacity
     grid, diesel, soc_hist, cost_hist = [], [], [], []
-    cost = 0
+    cost = 0.0
 
     for h in range(24):
-        net = load[h] - solar[h]
+        net = float(load[h] - solar[h])
 
+        # Use solar surplus to charge the battery. Any remaining surplus is
+        # curtailed (not forced into the battery beyond its SOC limit).
         if net < 0:
-            soc = min(soc + eta * min(-net, max_rate), soc_max)
-            net = 0
+            available_surplus = -net
+            charge = min(available_surplus, max_rate, max(0.0, (soc_max - soc) / eta))
+            soc = min(soc + eta * charge, soc_max)
+            net = 0.0
 
+        # Discharge only the energy available above the minimum SOC.
         if net > 0:
-            discharge = min(net, max_rate, soc - soc_min)
+            discharge = min(net, max_rate, max(0.0, (soc - soc_min) * eta))
             soc -= discharge / eta
             net -= discharge
 
-        if net > 0:
-            if net <= 3:
-                grid.append(net)
-                diesel.append(0)
-                cost += net * grid_price
-            else:
-                grid.append(3)
-                diesel.append(net - 3)
-                cost += 3 * grid_price + (net - 3) * diesel_price
-        else:
-            grid.append(0)
-            diesel.append(0)
-
+        # Same grid-import ceiling for the baseline and optimizer.
+        grid_import = min(net, grid_limit)
+        diesel_import = max(0.0, net - grid_import)
+        grid.append(grid_import)
+        diesel.append(diesel_import)
+        cost += grid_import * grid_price + diesel_import * diesel_price
         soc_hist.append(soc)
         cost_hist.append(cost)
 
     return grid, diesel, soc_hist, cost_hist
 
+
 # ================= OPTIMIZED =================
-def optimized(load, solar):
+def optimized(load, solar, target_final_soc):
+    """Cost-minimizing dispatch with curtailment and baseline-matched terminal SOC."""
     T = 24
     model = LpProblem("Microgrid_Optimization", LpMinimize)
 
-    # Create decision variables explicitly. This avoids relying on
-    # LpVariable.dicts(), which is the call that failed in the deployed app.
-    G = [LpVariable(f"Grid_{t}", lowBound=0) for t in range(T)]
+    G = [LpVariable(f"Grid_{t}", lowBound=0, upBound=grid_limit) for t in range(T)]
     D = [LpVariable(f"Diesel_{t}", lowBound=0) for t in range(T)]
     C = [LpVariable(f"Charge_{t}", lowBound=0, upBound=max_rate) for t in range(T)]
     B = [LpVariable(f"Discharge_{t}", lowBound=0, upBound=max_rate) for t in range(T)]
-
-    # SOC has T+1 values: the initial state plus the state after each hour.
+    # Excess renewable generation can be curtailed instead of making the
+    # power-balance equations infeasible when the battery is full.
+    CURT = [LpVariable(f"SolarCurtailment_{t}", lowBound=0, upBound=max(0.0, float(solar[t]))) for t in range(T)]
     SOC = [
         LpVariable(f"SOC_{t}", lowBound=soc_min, upBound=soc_max)
         for t in range(T + 1)
     ]
 
-    model += lpSum(
-        G[t] * grid_price + D[t] * diesel_price
-        for t in range(T)
-    )
-
-    # Initial battery state.
+    model += lpSum(G[t] * grid_price + D[t] * diesel_price for t in range(T))
     initial_soc = 0.5 * capacity
     model += SOC[0] == initial_soc
 
     for t in range(T):
-        # Hourly power balance.
-        model += solar[t] + G[t] + D[t] + B[t] == load[t] + C[t]
-
-        # Battery state transition, including the first hour.
+        # Solar + grid + diesel + battery discharge = load + battery charge
+        # + curtailed solar.
+        model += float(solar[t]) + G[t] + D[t] + B[t] == float(load[t]) + C[t] + CURT[t]
         model += SOC[t + 1] == SOC[t] + eta * C[t] - (1.0 / eta) * B[t]
 
-    # Preserve at least the starting charge at the end of the 24-hour cycle.
-    model += SOC[T] >= initial_soc
+    # Fair comparison: both strategies finish with exactly the same SOC.
+    # This prevents the optimizer from appearing cheaper merely by emptying
+    # the battery at the end of the 24-hour horizon.
+    model += SOC[T] == float(target_final_soc)
 
-    # Solve quietly and verify that the solver found an optimal solution.
     solver = PULP_CBC_CMD(msg=False)
     model.solve(solver)
-
     if model.status != LpStatusOptimal:
         raise RuntimeError(
             f"Optimization did not find an optimal solution. "
             f"Solver status: {LpStatus.get(model.status, model.status)}"
         )
 
-    grid = [value(G[t]) for t in range(T)]
-    diesel = [value(D[t]) for t in range(T)]
-    soc = [value(SOC[t + 1]) for t in range(T)]
+    grid = [float(value(G[t]) or 0.0) for t in range(T)]
+    diesel = [float(value(D[t]) or 0.0) for t in range(T)]
+    soc = [float(value(SOC[t + 1]) or 0.0) for t in range(T)]
+    curtailment = [float(value(CURT[t]) or 0.0) for t in range(T)]
 
     cost = []
-    c = 0
+    cumulative = 0.0
     for t in range(T):
-        c += grid[t]*grid_price + diesel[t]*diesel_price
-        cost.append(c)
+        cumulative += grid[t] * grid_price + diesel[t] * diesel_price
+        cost.append(cumulative)
 
-    return grid, diesel, soc, cost
+    return grid, diesel, soc, cost, curtailment
 
 # ================= CARBON EMISSION SETTINGS =================
 st.subheader("🌱 Carbon Emission Settings")
@@ -257,7 +263,9 @@ if st.button("Run Optimization"):
     rb_g, rb_d, rb_soc, rb_cost = rule_based(load, solar)
 
     try:
-        op_g, op_d, op_soc, op_cost = optimized(load, solar)
+        op_g, op_d, op_soc, op_cost, op_curtailment = optimized(
+            load, solar, target_final_soc=rb_soc[-1]
+        )
     except Exception as exc:
         st.error(
             "VoltIQ could not complete the optimization. "
@@ -272,7 +280,16 @@ if st.button("Run Optimization"):
     m1, m2, m3 = st.columns(3)
     m1.metric("Rule-Based Cost", f"Rs {rb_cost[-1]:.2f}")
     m2.metric("Optimized Cost", f"Rs {op_cost[-1]:.2f}")
-    m3.metric("Savings", f"Rs {rb_cost[-1] - op_cost[-1]:.2f}")
+    savings = rb_cost[-1] - op_cost[-1]
+    m3.metric("Savings", f"Rs {savings:.2f}")
+    if savings < -0.01:
+        st.error(
+            "Model consistency check failed: optimized cost is higher than the "
+            "rule-based cost, even though the baseline dispatch should be feasible "
+            "inside the optimization model. Do not treat this result as valid."
+        )
+    elif savings < 0:
+        st.info("The cost difference is within solver/display rounding tolerance.")
 
     # -------- Carbon emission calculation --------
     rb_grid_emissions = sum(rb_g) * grid_emission_factor
@@ -349,6 +366,14 @@ if st.button("Run Optimization"):
     ax4.set_ylabel("Cost (Rs)")
     ax4.legend()
     st.pyplot(fig4)
+
+    st.subheader("Solar Curtailment (Optimized Strategy)")
+    st.metric("Total curtailed solar energy", f"{sum(op_curtailment):.2f} kWh")
+    st.caption(
+        "Curtailment represents available solar generation that is not used because "
+        "load and battery charging capacity cannot absorb it. It prevents infeasible "
+        "solutions when solar generation exceeds demand and the battery is full."
+    )
 
     # -------- Decision Reasoning (Explainable Logic) --------
     st.subheader("🧠 Decision Reasoning (Explainable Logic)")
